@@ -26,6 +26,13 @@ const STATUS_STYLES = {
   Cancelado: { cell: "bg-red-300 text-red-950 font-semibold hover:bg-red-400", chip: "bg-red-300 text-red-950" },
 };
 
+// Tarjeta de turno (mismo formato que el historial de turnos del paciente)
+const CARD_STYLES = {
+  Finalizado: { bar: "border-l-green-500", chip: "bg-green-100 text-green-800" },
+  Cancelado: { bar: "border-l-red-500", chip: "bg-red-100 text-red-800" },
+  Confirmado: { bar: "border-l-pink-500", chip: "bg-pink-100 text-pink-800" },
+};
+
 const turnosRef = collection(db, "turnos");
 
 // === WHATSAPP ===
@@ -1109,38 +1116,43 @@ const Agenda = ({ patients, turnos = [], consultorios, treatments }) => {
         actions={[{ label: "Cerrar", onClick: closeModal }]}
       >
         {dailyAppointments.length > 0 ? (
-          <ul className="max-h-[60vh] overflow-y-auto">
-            {dailyAppointments.map((a) => (
-              <li key={a.id} className="bg-gray-100 p-3 mb-2 rounded flex justify-between items-center gap-3">
-                <div className="min-w-0 flex-1">
-                  <div className="font-bold">{a.patientName}</div>
-                  <div className="text-sm">
-                    {a.time} &middot; {a.treatment} &middot; {a.consultorio}
+          <ul className="max-h-[60vh] overflow-y-auto space-y-3">
+            {dailyAppointments.map((a) => {
+              const card = CARD_STYLES[a.status] || CARD_STYLES.Confirmado;
+              return (
+                <li key={a.id} className={`p-3 rounded-xl border border-gray-200 border-l-4 bg-white ${card.bar}`}>
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="font-semibold text-gray-800">
+                        {a.time} &middot; {a.patientName}
+                      </p>
+                      <p className="text-sm text-gray-600">
+                        {a.treatment}
+                        {a.consultorio ? ` · ${a.consultorio}` : ""}
+                      </p>
+                    </div>
+                    <span className={`shrink-0 px-2.5 py-0.5 rounded-full text-xs font-semibold ${card.chip}`}>
+                      {a.status || "Confirmado"}
+                    </span>
                   </div>
-                  <span
-                    className={`inline-block mt-1 px-2 py-0.5 rounded text-xs ${
-                      (STATUS_STYLES[a.status] || STATUS_STYLES.Confirmado).chip
-                    }`}
-                  >
-                    {a.status}
-                  </span>
-                  {a.status === "Confirmado" && (
-                    <div className="mt-2 flex flex-wrap items-center gap-2 empty:hidden">{renderWhatsApp(a)}</div>
-                  )}
-                </div>
-                {(a.status === "Confirmado" || a.status === "Cancelado") && (
-                  <button
-                    className="bg-red-50 text-red-700 border border-red-200 px-4 py-2 rounded-lg text-sm font-medium hover:bg-red-100 transition"
-                    onClick={() => {
-                      confirmDeleteAppointment(a);
-                      setDailyModalOpen(false);
-                    }}
-                  >
-                    Eliminar
-                  </button>
-                )}
-              </li>
-            ))}
+
+                  <div className="mt-2 flex flex-wrap items-center gap-2 empty:hidden">
+                    {a.status === "Confirmado" && renderWhatsApp(a)}
+                    {(a.status === "Confirmado" || a.status === "Cancelado") && (
+                      <button
+                        className="ml-auto bg-red-50 text-red-700 border border-red-200 px-3 py-1.5 rounded-lg text-sm font-medium hover:bg-red-100 transition"
+                        onClick={() => {
+                          confirmDeleteAppointment(a);
+                          setDailyModalOpen(false);
+                        }}
+                      >
+                        Eliminar
+                      </button>
+                    )}
+                  </div>
+                </li>
+              );
+            })}
           </ul>
         ) : (
           <p>No hay turnos agendados para este día.</p>
