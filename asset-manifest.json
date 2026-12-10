@@ -1,16 +1,16 @@
 {
   "files": {
-    "main.css": "/agenda/static/css/main.912315b0.css",
-    "main.js": "/agenda/static/js/main.2a224979.js",
+    "main.css": "/agenda/static/css/main.932f235a.css",
+    "main.js": "/agenda/static/js/main.d9f8326a.js",
     "static/js/453.761dcefd.chunk.js": "/agenda/static/js/453.761dcefd.chunk.js",
     "static/media/lh_estetica.png": "/agenda/static/media/lh_estetica.bc38adcc9f5dc993fbc1.png",
     "index.html": "/agenda/index.html",
-    "main.912315b0.css.map": "/agenda/static/css/main.912315b0.css.map",
-    "main.2a224979.js.map": "/agenda/static/js/main.2a224979.js.map",
+    "main.932f235a.css.map": "/agenda/static/css/main.932f235a.css.map",
+    "main.d9f8326a.js.map": "/agenda/static/js/main.d9f8326a.js.map",
     "453.761dcefd.chunk.js.map": "/agenda/static/js/453.761dcefd.chunk.js.map"
   },
   "entrypoints": [
-    "static/css/main.912315b0.css",
-    "static/js/main.2a224979.js"
+    "static/css/main.932f235a.css",
+    "static/js/main.d9f8326a.js"
   ]
 }
