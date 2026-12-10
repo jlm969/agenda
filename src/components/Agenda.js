@@ -4,6 +4,7 @@ import { AiOutlineSetting } from "react-icons/ai";
 import { db } from "../firebase";
 import Modal from "./Modal";
 import SearchableDropdown from "./SearchableDropdown";
+import { parseQuickText } from "../utils/quickParse";
 
 // === CONSTANTES ===
 const START_HOUR = 9;
@@ -127,19 +128,52 @@ const PLACEHOLDERS = [
   { key: "mapa", label: "Link de Maps" },
 ];
 
+// Mensaje de confirmación: se ofrece apenas se agenda un turno
+const CONFIRM_TEMPLATE_KEY = "agenda_lh_mensaje_confirmacion";
+
+const DEFAULT_CONFIRM_TEMPLATE = `Hola {paciente}, te confirmamos tu turno de {tratamiento}: {dia} a las {hora}.
+
+📍 {lugar}
+{direccion}
+Cómo llegar: {mapa}
+
+¡Te esperamos!`;
+
 // Secciones de la ventana de configuración (para sumar más en el futuro)
 const SETTINGS_TABS = [
-  { id: "message", label: "Mensaje" },
+  { id: "message", label: "Recordatorio" },
+  { id: "confirmation", label: "Confirmación" },
   { id: "places", label: "Lugares" },
 ];
 
-const loadTemplate = () => {
+const loadTemplate = (key, fallback) => {
   try {
-    return localStorage.getItem(TEMPLATE_KEY) || DEFAULT_TEMPLATE;
+    return localStorage.getItem(key) || fallback;
   } catch (error) {
-    return DEFAULT_TEMPLATE;
+    return fallback;
   }
 };
+
+// Último consultorio usado (se propone al agendar)
+const LAST_CONSULTORIO_KEY = "agenda_lh_ultimo_consultorio";
+const readLastConsultorio = () => {
+  try {
+    return localStorage.getItem(LAST_CONSULTORIO_KEY) || "";
+  } catch (error) {
+    return "";
+  }
+};
+const saveLastConsultorio = (name) => {
+  try {
+    localStorage.setItem(LAST_CONSULTORIO_KEY, name);
+  } catch (error) {
+    // Si no se puede guardar, simplemente no se recuerda
+  }
+};
+
+// Turno rápido
+const EMPTY_QUICK = { patientName: "", newPatient: false, newPhone: "", treatment: "", consultorio: "", date: "", time: "" };
+const EMPTY_HINTS = { patientCandidates: [], treatmentCandidates: [], adjusted: false, patientQuery: "" };
 
 // Dirección completa: calle y número, ciudad y provincia (solo lo que esté cargado)
 const buildAddress = (place) =>
@@ -266,11 +300,22 @@ const Agenda = ({ patients, turnos = [], consultorios, treatments }) => {
   const [phoneDrafts, setPhoneDrafts] = useState({});
 
   // Mensaje del recordatorio (editable) y datos de los lugares
-  const [template, setTemplate] = useState(loadTemplate);
+  const [template, setTemplate] = useState(() => loadTemplate(TEMPLATE_KEY, DEFAULT_TEMPLATE));
+  const [confirmTemplate, setConfirmTemplate] = useState(() => loadTemplate(CONFIRM_TEMPLATE_KEY, DEFAULT_CONFIRM_TEMPLATE));
+  const [confirmDraft, setConfirmDraft] = useState("");
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState("message");
   const [templateDraft, setTemplateDraft] = useState("");
   const templateRef = useRef(null);
+
+  // Turno rápido y confirmación al agendar
+  const [quickOpen, setQuickOpen] = useState(false);
+  const [quickText, setQuickText] = useState("");
+  const [quick, setQuick] = useState(EMPTY_QUICK);
+  const [quickManual, setQuickManual] = useState({});
+  const [quickHints, setQuickHints] = useState(EMPTY_HINTS);
+  const [savedInfo, setSavedInfo] = useState(null);
+  const [savedPhoneDraft, setSavedPhoneDraft] = useState("");
 
   const [dailyModalOpen, setDailyModalOpen] = useState(false);
   const [selectedDayForModal, setSelectedDayForModal] = useState(null);
@@ -423,25 +468,198 @@ const Agenda = ({ patients, turnos = [], consultorios, treatments }) => {
     );
   };
 
-  // === EDITOR DEL MENSAJE ===
+  // === CONSULTORIO POR DEFECTO ===
+  // Los turnos de un mismo día son siempre en el mismo consultorio
+  const consultorioOfDay = (dateKey) => {
+    const names = (consultorios || []).map((c) => c.name);
+    const counts = new Map();
+    turnos.forEach((t) => {
+      if (t.date === dateKey && names.includes(t.consultorio)) counts.set(t.consultorio, (counts.get(t.consultorio) || 0) + 1);
+    });
+    return [...counts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] || "";
+  };
+
+  // Se propone el consultorio de ese día; si no hay turnos, el último usado; si hay uno solo, ese
+  const defaultConsultorioFor = (dateKey) => {
+    const names = (consultorios || []).map((c) => c.name);
+    const ofDay = consultorioOfDay(dateKey);
+    if (ofDay) return ofDay;
+    const last = readLastConsultorio();
+    if (last && names.includes(last)) return last;
+    return names.length === 1 ? names[0] : "";
+  };
+
+  // === TURNO RÁPIDO ===
+  const openQuick = () => {
+    setQuickText("");
+    setQuick({ ...EMPTY_QUICK, consultorio: defaultConsultorioFor(todayKey) });
+    setQuickManual({});
+    setQuickHints(EMPTY_HINTS);
+    setQuickOpen(true);
+  };
+  const closeQuick = () => setQuickOpen(false);
+
+  // Al escribir o dictar, se completan los campos que ella no haya tocado a mano
+  const onQuickText = (text) => {
+    setQuickText(text);
+    const r = parseQuickText(text, { now: new Date(now), patients, treatments });
+    setQuickHints({
+      patientCandidates: r.patientCandidates,
+      treatmentCandidates: r.treatmentCandidates,
+      adjusted: r.timeAdjusted,
+      patientQuery: r.patientQuery,
+    });
+    setQuick((prev) => {
+      const next = { ...prev };
+      if (!quickManual.date) next.date = r.date;
+      if (!quickManual.time) next.time = r.time;
+      if (!quickManual.treatment) next.treatment = r.treatment ? r.treatment.name : "";
+      if (!quickManual.patient) {
+        next.patientName = r.patient ? r.patient.name : "";
+        next.newPatient = false;
+      }
+      if (!quickManual.consultorio) next.consultorio = defaultConsultorioFor(next.date || todayKey);
+      return next;
+    });
+  };
+
+  // Cambio a mano de un campo: ya no se pisa con lo que se escriba arriba
+  const setQuickField = (field, value, group = field) => {
+    setQuickManual((m) => ({ ...m, [group]: true }));
+    setQuick((prev) => {
+      const next = { ...prev, [field]: value };
+      if (field === "date" && !quickManual.consultorio) next.consultorio = defaultConsultorioFor(value || todayKey);
+      return next;
+    });
+  };
+
+  const startNewPatient = () => {
+    setQuickManual((m) => ({ ...m, patient: true }));
+    setQuick((prev) => ({ ...prev, newPatient: true, patientName: quickHints.patientQuery || "" }));
+  };
+
+  // Lo que impide o conviene revisar antes de agendar
+  const quickIssues = (() => {
+    const blocking = [];
+    const soft = [];
+    if (quick.date) {
+      if (new Date(quick.date + "T00:00:00").getDay() === 0) blocking.push("Los domingos no hay agenda.");
+      if (quick.date < todayKey) blocking.push("Esa fecha ya pasó.");
+    }
+    if (quick.time && !TIME_SLOTS.includes(quick.time)) {
+      blocking.push(`Esa hora está fuera del horario de la agenda (${TIME_SLOTS[0]} a ${TIME_SLOTS[TIME_SLOTS.length - 1]}).`);
+    }
+    if (quick.date && quick.time && TIME_SLOTS.includes(quick.time)) {
+      const busy = turnosBySlot.get(`${quick.date}|${quick.time}`);
+      if (busy) blocking.push(`Ese horario ya está ocupado por ${busy.patientName}.`);
+      else if (slotTime(quick.date, quick.time) <= now) blocking.push("Ese horario ya pasó.");
+    }
+    if (quickHints.adjusted && quick.time) soft.push(`Se ajustó la hora a ${quick.time} (los turnos son de 30 minutos).`);
+    const dayCons = quick.date ? consultorioOfDay(quick.date) : "";
+    if (dayCons && quick.consultorio && dayCons !== quick.consultorio) soft.push(`Ese día los turnos son en ${dayCons}.`);
+    return { blocking, soft };
+  })();
+
+  const saveQuick = () => {
+    const missing = [];
+    if (!String(quick.patientName || "").trim()) missing.push("el paciente");
+    if (!quick.treatment) missing.push("el tratamiento");
+    if (!quick.consultorio) missing.push("el consultorio");
+    if (!quick.date) missing.push("la fecha");
+    if (!quick.time) missing.push("la hora");
+    if (missing.length > 0) {
+      alert(`Falta completar ${missing.join(", ")}.`);
+      return;
+    }
+    if (quickIssues.blocking.length > 0) {
+      alert(quickIssues.blocking[0]);
+      return;
+    }
+    runAction(async () => {
+      const typedName = quick.patientName.trim();
+      let patient = findPatient(patients, typedName);
+      let patientId = patient ? patient.id : null;
+      let phone = patient ? patient.phone : "";
+      // Paciente nuevo: se crea la ficha (si ya existía una con ese nombre, se usa esa)
+      if (!patient) {
+        phone = quick.newPhone.trim();
+        const ref = await addDoc(collection(db, "pacientes"), { name: typedName, phone, email: "", photo: "" });
+        patientId = ref.id;
+      }
+      const turno = {
+        date: quick.date,
+        time: quick.time,
+        patientName: patient ? patient.name : typedName,
+        consultorio: quick.consultorio,
+        treatment: quick.treatment,
+        status: "Confirmado",
+        notes: "",
+        photos: [],
+      };
+      const turnoRef = await addDoc(turnosRef, turno);
+      saveLastConsultorio(turno.consultorio);
+      setQuickOpen(false);
+      openSaved({ id: turnoRef.id, ...turno }, patientId, phone);
+    });
+  };
+
+  // === CONFIRMACIÓN AL AGENDAR ===
+  const openSaved = (appointment, patientId, phone) => {
+    setSavedInfo({ appointment, patientId: patientId || null, phone: String(phone || "").trim(), sentAt: null });
+    setSavedPhoneDraft("");
+  };
+
+  const saveSavedPhone = () => {
+    const phone = savedPhoneDraft.trim();
+    if (!toWhatsAppNumber(phone)) {
+      alert("El teléfono no es válido. Escribí el código de área y el número, sin 0 ni 15.");
+      return;
+    }
+    runAction(async () => {
+      if (savedInfo.patientId) await updateDoc(doc(db, "pacientes", savedInfo.patientId), { phone });
+      setSavedInfo((prev) => ({ ...prev, phone }));
+    });
+  };
+
+  // Deja registrado que se abrió WhatsApp con la confirmación
+  const markConfirmationSent = () => {
+    const id = savedInfo && savedInfo.appointment.id;
+    setSavedInfo((prev) => ({ ...prev, sentAt: Date.now() }));
+    if (id) {
+      updateDoc(doc(db, "turnos", id), { confirmationSentAt: Date.now() }).catch((error) =>
+        console.error("No se pudo registrar la confirmación:", error)
+      );
+    }
+  };
+
+  // === EDITOR DE LOS MENSAJES ===
+  const isConfirmTab = settingsTab === "confirmation";
+  const activeDraft = isConfirmTab ? confirmDraft : templateDraft;
+  const setActiveDraft = isConfirmTab ? setConfirmDraft : setTemplateDraft;
+  const activeDefault = isConfirmTab ? DEFAULT_CONFIRM_TEMPLATE : DEFAULT_TEMPLATE;
+
   const openSettings = () => {
     setTemplateDraft(template);
+    setConfirmDraft(confirmTemplate);
     setSettingsTab("message");
     setSettingsOpen(true);
   };
   const closeSettings = () => setSettingsOpen(false);
 
   const saveTemplate = () => {
-    const text = templateDraft.trim();
-    if (!text) {
-      alert("El mensaje no puede quedar vacío.");
+    const reminder = templateDraft.trim();
+    const confirmation = confirmDraft.trim();
+    if (!reminder || !confirmation) {
+      alert("Los mensajes no pueden quedar vacíos.");
       return;
     }
-    setTemplate(text);
+    setTemplate(reminder);
+    setConfirmTemplate(confirmation);
     try {
-      localStorage.setItem(TEMPLATE_KEY, text);
+      localStorage.setItem(TEMPLATE_KEY, reminder);
+      localStorage.setItem(CONFIRM_TEMPLATE_KEY, confirmation);
     } catch (error) {
-      alert("No se pudo guardar el mensaje en este navegador. Se va a usar hasta que cierres la app.");
+      alert("No se pudieron guardar los mensajes en este navegador. Se van a usar hasta que cierres la app.");
     }
     closeSettings();
   };
@@ -451,12 +669,12 @@ const Agenda = ({ patients, turnos = [], consultorios, treatments }) => {
     const token = `{${key}}`;
     const el = templateRef.current;
     if (!el) {
-      setTemplateDraft((prev) => prev + token);
+      setActiveDraft((prev) => prev + token);
       return;
     }
-    const start = el.selectionStart ?? templateDraft.length;
-    const end = el.selectionEnd ?? templateDraft.length;
-    setTemplateDraft(templateDraft.slice(0, start) + token + templateDraft.slice(end));
+    const start = el.selectionStart ?? activeDraft.length;
+    const end = el.selectionEnd ?? activeDraft.length;
+    setActiveDraft(activeDraft.slice(0, start) + token + activeDraft.slice(end));
     requestAnimationFrame(() => {
       el.focus();
       el.setSelectionRange(start + token.length, start + token.length);
@@ -539,7 +757,7 @@ const Agenda = ({ patients, turnos = [], consultorios, treatments }) => {
         date: toDateKey(day),
         time: time,
         patientName: "",
-        consultorio: "",
+        consultorio: defaultConsultorioFor(toDateKey(day)),
         treatment: "",
         status: "Confirmado",
         notes: "",
@@ -592,8 +810,12 @@ const Agenda = ({ patients, turnos = [], consultorios, treatments }) => {
       return;
     }
     runAction(async () => {
-      await addDoc(turnosRef, { ...withoutId(newAppointment), status: "Confirmado" });
+      const payload = { ...withoutId(newAppointment), status: "Confirmado" };
+      const ref = await addDoc(turnosRef, payload);
+      saveLastConsultorio(payload.consultorio);
+      const patient = findPatient(patients, payload.patientName);
       closeModal();
+      openSaved({ id: ref.id, ...payload }, patient ? patient.id : null, patient ? patient.phone : "");
     });
   };
 
@@ -777,7 +999,7 @@ const Agenda = ({ patients, turnos = [], consultorios, treatments }) => {
   };
 
   return (
-    <div>
+    <div className="pb-24">
       {/* Encabezado */}
       <div className="flex items-center justify-between gap-3 mb-2">
         <h2 className="text-2xl font-semibold text-pink-600">Agenda de turnos</h2>
@@ -1159,21 +1381,286 @@ const Agenda = ({ patients, turnos = [], consultorios, treatments }) => {
         )}
       </Modal>
 
+      {/* Modal: turno rápido */}
+      <Modal
+        isOpen={quickOpen}
+        onClose={closeQuick}
+        title="Turno rápido"
+        actions={[
+          { label: "Cancelar", onClick: closeQuick, className: "bg-gray-300 text-gray-700 hover:bg-gray-400" },
+          { label: "Agendar", onClick: saveQuick },
+        ]}
+      >
+        <div className="flex flex-col gap-4">
+          <div>
+            <label htmlFor="quick-text" className="block text-sm font-medium text-gray-700 mb-1">
+              Escribí o dictá el turno
+            </label>
+            <textarea
+              id="quick-text"
+              rows={2}
+              value={quickText}
+              onChange={(e) => onQuickText(e.target.value)}
+              placeholder="Ej: Jimena Gonzales jueves 15:30 toxina"
+              className="border p-3 rounded w-full"
+            />
+            <p className="text-xs text-gray-500 mt-1">
+              Podés usar el micrófono del teclado. Abajo se completa solo: revisalo antes de agendar.
+            </p>
+          </div>
+
+          <div className="rounded-xl border border-gray-200 bg-gray-50 p-3 flex flex-col gap-3">
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label htmlFor="quick-date" className="block text-sm font-medium text-gray-700 mb-1">Fecha</label>
+                <input
+                  id="quick-date"
+                  type="date"
+                  min={todayKey}
+                  value={quick.date}
+                  onChange={(e) => setQuickField("date", e.target.value)}
+                  className="border p-2 rounded w-full bg-white"
+                />
+              </div>
+              <div>
+                <label htmlFor="quick-time" className="block text-sm font-medium text-gray-700 mb-1">Hora</label>
+                <select
+                  id="quick-time"
+                  value={TIME_SLOTS.includes(quick.time) ? quick.time : ""}
+                  onChange={(e) => setQuickField("time", e.target.value)}
+                  className="border p-2 rounded w-full bg-white"
+                >
+                  <option value="">Elegí</option>
+                  {TIME_SLOTS.map((t) => {
+                    const busy = Boolean(quick.date) && turnosBySlot.has(`${quick.date}|${t}`);
+                    const past = Boolean(quick.date) && slotTime(quick.date, t) <= now;
+                    return (
+                      <option key={t} value={t} disabled={busy || past}>
+                        {t}
+                        {busy ? " · ocupado" : ""}
+                      </option>
+                    );
+                  })}
+                </select>
+              </div>
+            </div>
+            {quick.date && (
+              <p className="text-sm text-gray-600 -mt-1">
+                {new Date(quick.date + "T00:00:00").toLocaleDateString("es-AR", { weekday: "long", day: "numeric", month: "long" })}
+              </p>
+            )}
+
+            <div>
+              <label className="block text-sm font-medium text-gray-700 mb-1">Paciente</label>
+              {quick.newPatient ? (
+                <div className="flex flex-col gap-2">
+                  <input
+                    type="text"
+                    aria-label="Nombre del paciente nuevo"
+                    placeholder="Nombre y apellido"
+                    value={quick.patientName}
+                    onChange={(e) => setQuickField("patientName", e.target.value, "patient")}
+                    className="border p-2 rounded w-full bg-white"
+                  />
+                  <input
+                    type="tel"
+                    inputMode="tel"
+                    aria-label="Teléfono del paciente nuevo"
+                    placeholder="Teléfono (código de área y número)"
+                    value={quick.newPhone}
+                    onChange={(e) => setQuick((prev) => ({ ...prev, newPhone: e.target.value }))}
+                    className="border p-2 rounded w-full bg-white"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setQuick((prev) => ({ ...prev, newPatient: false, patientName: "" }))}
+                    className="self-start text-xs text-pink-700 underline"
+                  >
+                    Elegir uno que ya existe
+                  </button>
+                </div>
+              ) : (
+                <>
+                  <SearchableDropdown
+                    options={patients}
+                    placeholder="Buscar paciente..."
+                    value={quick.patientName}
+                    onSelect={(o) => setQuickField("patientName", o.name, "patient")}
+                  />
+                  {!quick.patientName && quickHints.patientCandidates.length > 0 && (
+                    <div className="mt-2">
+                      <p className="text-xs text-gray-500 mb-1">¿Es alguno de estos?</p>
+                      <div className="flex flex-wrap gap-2">
+                        {quickHints.patientCandidates.map((p) => (
+                          <button
+                            key={p.id}
+                            type="button"
+                            onClick={() => setQuickField("patientName", p.name, "patient")}
+                            className="px-3 py-1 rounded-full bg-pink-100 text-pink-800 text-sm hover:bg-pink-200 transition"
+                          >
+                            {p.name}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                  {!quick.patientName && (
+                    <button type="button" onClick={startNewPatient} className="mt-2 text-sm text-pink-700 underline">
+                      {quickHints.patientQuery ? `+ Crear paciente nuevo "${quickHints.patientQuery}"` : "+ Paciente nuevo"}
+                    </button>
+                  )}
+                </>
+              )}
+            </div>
+
+            <div>
+              <label className="block text-sm font-medium text-gray-700 mb-1">Tratamiento</label>
+              <SearchableDropdown
+                options={treatments}
+                placeholder="Buscar tratamiento..."
+                value={quick.treatment}
+                onSelect={(o) => setQuickField("treatment", o.name)}
+              />
+              {!quick.treatment && quickHints.treatmentCandidates.length > 0 && (
+                <div className="mt-2">
+                  <p className="text-xs text-gray-500 mb-1">¿Cuál de estos?</p>
+                  <div className="flex flex-wrap gap-2">
+                    {quickHints.treatmentCandidates.map((tr) => (
+                      <button
+                        key={tr.id}
+                        type="button"
+                        onClick={() => setQuickField("treatment", tr.name)}
+                        className="px-3 py-1 rounded-full bg-pink-100 text-pink-800 text-sm hover:bg-pink-200 transition"
+                      >
+                        {tr.name}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div>
+              <label className="block text-sm font-medium text-gray-700 mb-1">Consultorio</label>
+              <SearchableDropdown
+                options={consultorios}
+                placeholder="Buscar consultorio..."
+                value={quick.consultorio}
+                onSelect={(o) => setQuickField("consultorio", o.name)}
+              />
+            </div>
+          </div>
+
+          {quickIssues.blocking.map((msg) => (
+            <p key={msg} role="alert" className="text-sm rounded-lg bg-red-50 text-red-700 px-3 py-2">
+              {msg}
+            </p>
+          ))}
+          {quickIssues.soft.map((msg) => (
+            <p key={msg} className="text-sm rounded-lg bg-yellow-50 text-yellow-800 px-3 py-2">
+              {msg}
+            </p>
+          ))}
+        </div>
+      </Modal>
+
+      {/* Modal: turno agendado y confirmación por WhatsApp */}
+      <Modal
+        isOpen={savedInfo !== null}
+        onClose={() => setSavedInfo(null)}
+        title="Turno agendado"
+        actions={[
+          { label: "Listo", onClick: () => setSavedInfo(null), className: "bg-gray-300 text-gray-700 hover:bg-gray-400" },
+          {
+            label: "Agendar otro",
+            onClick: () => {
+              setSavedInfo(null);
+              openQuick();
+            },
+            className: "bg-white text-gray-700 border border-gray-300 hover:bg-gray-50",
+          },
+        ]}
+      >
+        {savedInfo && (
+          <div className="flex flex-col gap-3">
+            <div className={`p-3 rounded-xl border border-gray-200 border-l-4 bg-white ${CARD_STYLES.Confirmado.bar}`}>
+              <p className="font-semibold text-gray-800">
+                {savedInfo.appointment.time} &middot; {savedInfo.appointment.patientName}
+              </p>
+              <p className="text-sm text-gray-600">
+                {new Date(savedInfo.appointment.date + "T00:00:00").toLocaleDateString("es-AR", {
+                  weekday: "long",
+                  day: "numeric",
+                  month: "long",
+                })}
+              </p>
+              <p className="text-sm text-gray-600">
+                {savedInfo.appointment.treatment}
+                {savedInfo.appointment.consultorio ? ` · ${savedInfo.appointment.consultorio}` : ""}
+              </p>
+            </div>
+
+            {toWhatsAppNumber(savedInfo.phone) ? (
+              <div className="flex flex-wrap items-center gap-2">
+                <a
+                  href={`https://wa.me/${toWhatsAppNumber(savedInfo.phone)}?text=${encodeURIComponent(
+                    buildMessage(confirmTemplate, savedInfo.appointment, consultorios)
+                  )}`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={markConfirmationSent}
+                  className="bg-green-600 text-white px-4 py-2 rounded-lg text-sm font-medium hover:bg-green-700 transition"
+                >
+                  {savedInfo.sentAt ? "Enviar de nuevo" : "Enviar confirmación por WhatsApp"}
+                </a>
+                {savedInfo.sentAt && <span className="text-xs text-green-700">Abierto en WhatsApp</span>}
+              </div>
+            ) : (
+              <div>
+                <p className="text-sm text-gray-600 mb-1">
+                  {savedInfo.phone
+                    ? `El teléfono guardado (${savedInfo.phone}) está incompleto: falta el código de área.`
+                    : "Este paciente no tiene teléfono guardado."}{" "}
+                  Cargalo para enviar la confirmación.
+                </p>
+                <div className="flex gap-2">
+                  <input
+                    type="tel"
+                    inputMode="tel"
+                    aria-label="Teléfono del paciente"
+                    placeholder="Código de área y número"
+                    value={savedPhoneDraft}
+                    onChange={(e) => setSavedPhoneDraft(e.target.value)}
+                    className="border p-2 rounded flex-1 min-w-0 text-sm"
+                  />
+                  <button
+                    onClick={saveSavedPhone}
+                    className="bg-pink-500 text-white px-3 py-2 rounded text-sm hover:bg-pink-600 transition"
+                  >
+                    Guardar teléfono
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+      </Modal>
+
       {/* Modal: configuración */}
       <Modal
         isOpen={settingsOpen}
         onClose={closeSettings}
         title="Configuración"
         actions={
-          settingsTab === "message"
+          settingsTab !== "places"
             ? [
                 { label: "Cerrar", onClick: closeSettings, className: "bg-gray-300 text-gray-700 hover:bg-gray-400" },
                 {
                   label: "Restaurar original",
-                  onClick: () => setTemplateDraft(DEFAULT_TEMPLATE),
+                  onClick: () => setActiveDraft(activeDefault),
                   className: "bg-white text-gray-700 border border-gray-300 hover:bg-gray-50",
                 },
-                { label: "Guardar mensaje", onClick: saveTemplate },
+                { label: "Guardar mensajes", onClick: saveTemplate },
               ]
             : [{ label: "Cerrar", onClick: closeSettings, className: "bg-gray-300 text-gray-700 hover:bg-gray-400" }]
         }
@@ -1194,18 +1681,18 @@ const Agenda = ({ patients, turnos = [], consultorios, treatments }) => {
           ))}
         </div>
 
-        {settingsTab === "message" && (
+        {settingsTab !== "places" && (
           <div className="flex flex-col gap-4">
             <div>
               <label htmlFor="mensaje" className="block text-sm font-medium text-gray-700 mb-1">
-                Mensaje de recordatorio
+                {isConfirmTab ? "Mensaje de confirmación (se ofrece al agendar el turno)" : "Mensaje de recordatorio (para el día anterior)"}
               </label>
               <textarea
                 id="mensaje"
                 ref={templateRef}
                 rows={8}
-                value={templateDraft}
-                onChange={(e) => setTemplateDraft(e.target.value)}
+                value={activeDraft}
+                onChange={(e) => setActiveDraft(e.target.value)}
                 className="border p-3 rounded w-full text-sm"
               />
               <p className="text-xs text-gray-500 mt-1 mb-2">
@@ -1229,7 +1716,7 @@ const Agenda = ({ patients, turnos = [], consultorios, treatments }) => {
             <div>
               <p className="block text-sm font-medium text-gray-700 mb-1">Vista previa</p>
               <div className="whitespace-pre-wrap break-words bg-green-50 border border-green-200 rounded p-3 text-sm">
-                {buildMessage(templateDraft, sampleAppointment, consultorios)}
+                {buildMessage(activeDraft, sampleAppointment, consultorios)}
               </div>
               <p className="text-xs text-gray-500 mt-1">Con los datos de un turno real próximo, o de ejemplo si no hay.</p>
             </div>
@@ -1301,6 +1788,17 @@ const Agenda = ({ patients, turnos = [], consultorios, treatments }) => {
       >
         <p>¿Seguro que querés eliminar este turno? Esta acción no se puede deshacer.</p>
       </Modal>
+
+      {/* Botón flotante: turno rápido */}
+      <button
+        onClick={openQuick}
+        aria-label="Turno rápido"
+        className="fixed right-4 z-30 flex items-center gap-2 bg-pink-500 text-white font-semibold rounded-full shadow-lg px-5 py-3 hover:bg-pink-600 transition"
+        style={{ bottom: "calc(1.25rem + env(safe-area-inset-bottom, 0px))" }}
+      >
+        <span className="text-xl leading-none">+</span>
+        <span>Turno rápido</span>
+      </button>
     </div>
   );
 };
