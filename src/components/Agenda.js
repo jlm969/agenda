@@ -8,15 +8,18 @@ import { parseQuickText } from "../utils/quickParse";
 
 // === CONSTANTES ===
 const START_HOUR = 9;
-const END_HOUR = 20;
+const LAST_SLOT = "21:00"; // último horario en el que puede empezar un turno
 const WEEKDAY_NAMES = ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado"];
 
-// Turnos de 30 minutos
+// Turnos de 30 minutos, desde las 09:00 hasta el último horario
 const TIME_SLOTS = (() => {
   const slots = [];
-  for (let h = START_HOUR; h < END_HOUR; h++) {
-    slots.push(`${String(h).padStart(2, "0")}:00`);
-    slots.push(`${String(h).padStart(2, "0")}:30`);
+  for (let h = START_HOUR; h <= 23; h++) {
+    for (const minutes of ["00", "30"]) {
+      const slot = `${String(h).padStart(2, "0")}:${minutes}`;
+      if (slot > LAST_SLOT) return slots;
+      slots.push(slot);
+    }
   }
   return slots;
 })();

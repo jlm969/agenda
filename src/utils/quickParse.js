@@ -72,7 +72,7 @@ export function parseQuickText(text, { now = new Date(), patients = [], treatmen
     let m;
     while ((m = g.exec(work))) {
       const before = work[m.index - 1] || " ";
-      if (/[\d/:.\-]/.test(before)) continue;
+      if (/[\d/:.-]/.test(before)) continue;
       if (!valid || valid(m)) return m;
     }
     return null;
